@@ -15,9 +15,24 @@
 > `chial_app/importer/` (`xlsheet.py` cached workbook access, `dues_importer.py` ledger parser, `report_importer.py` report/party/invoice sheets, `loader.py` batch loader),
 > `chial_app/api/main.py` (reports, reconcile, exceptions, Excel export, verification pack), `chial_app/tests/`.
 >
-> **Result on the real dues file (as on 14-Aug-2026, 62 ledgers, 9,686 lines):** delay days equal Excel's on 98% of lines. Total outstanding per account:
-> 56 match within Rs 1, 5 explained by a listed cause, 2 within Rs 10, 0 unexplained. TDS outstanding: 55 match, 2 explained, 1 near, 2 differ (Air Charter, HPCL).
-> Interest: 11 match, 38 differ (needs the client's rule, section 7 Q1). SD grand total matches Excel exactly.
+> **Result on the real dues file (as on 14-Aug-2026, 62 ledgers, 9,686 lines):** delay days equal Excel's on 98% of lines. Every figure except interest now matches Excel
+> within Rs 1 or is explained by a named cause (0 near, 0 different): total outstanding 56 match + 7 explained; TDS outstanding 55 match + 5 explained; each of the six ageing
+> columns matches or is explained (54 ageing cells differed from Excel, 51 by more than Rs 1000; all explained). Interest: 11 match, 38 differ, 5 near (needs the client's rule, section 7 Q1). SD grand total
+> matches Excel exactly. A test (`test_every_non_interest_difference_is_matched_or_explained`) keeps it that way.
+>
+> **Why Excel differs (built 2026-12-08):** `fn_reconcile` names the cause of each difference and `chial_app/api/causes.py` says what each means in plain words (shown under the
+> Reconciliation table and on the pack's "What the causes mean" sheet). Causes live in SQL where the explanation depends on the as-on date or settings: `fn_ageing_explain` replays
+> Excel's report ageing formulas (`=SUMIF(ledger!N:N, label, ledger!G:G)` over a fixed row range) from the per-line values stored at import and traces each difference to a line:
+> range stops before later bills (42 cells, 24 accounts, Rs 12.6 cr; the range was never extended), report row reads another ledger or a hidden one, a typed amount at the end of
+> the formula (Indus Tower +947,982), Excel's Days column being 0 for unpaid bills so old bills fall under '6 Months' (IOCL), credits netted inside a bucket. TDS: Air Charter's TDS and
+> total cells read the same cell (B93), Civil Aviation Haryana's TDS cell is blank, HPCL's `SUM(L352:L354)` stops short of rows 355-357. Total: IB's `SUBTOTAL(9,G164:G211)` leaves
+> out a block from row 10; Indus Tower types 0.31 into ten Realisation formulas that the roll-forward totals ignore. The importer flags lines left out of a short total range
+> (`OUTSIDE_EXCEL_TDS_RANGE`, `OUTSIDE_EXCEL_SUM_RANGE`; issues `TDS_TOTAL_RANGE_SHORT`, `OS_TOTAL_RANGE_SHORT`), so changing the importer needs a re-import to refresh them.
+>
+> **Ageing now ties out (built 2026-12-08):** the six buckets hold open bills that have a due date. `fn_account_summary` also returns `age_no_due_date` (amounts typed with no
+> due date: 9 lines, Rs 8.7 lakh) and `age_credits` (credit notes and payments typed without a bill, not applied to any bucket: Rs 2.0 cr net), so buckets + both = bills
+> outstanding for every account (19 accounts did not tie before). The Debtor ageing page shows both columns. Credits are not applied to the oldest bucket on purpose: which bill a
+> credit settles is the client's call.
 >
 > **Ledger facts learned from the real file** (all handled in `dues_importer.py`): totals can appear mid-block and bills continue after them; the roll-forward
 > block / SD receipt tables below a ledger must not be read as bills; payments are sometimes typed with no bill (in the Net Payment, Outstanding or Realisation
