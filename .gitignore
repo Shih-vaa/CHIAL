@@ -1,0 +1,21 @@
+# local environments and databases
+.venv/
+.pgdata/
+.cache/
+node_modules/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+.env.*
+
+# build output (npm run build recreates it)
+frontend/dist/
+
+# client data and anything generated from it (verification packs, invoice checks): keep out of the repository
+data/*.xlsx
+reports/
+
+# local tooling
+.claude/
+.DS_Store
