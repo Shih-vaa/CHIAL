@@ -7,11 +7,11 @@ import { date, exact, intf, money, UNITS } from '../format.js'
 
 const FLAG_LABEL = {
   MANUAL_ADJ: 'hard-coded amount in Excel formula', OUTSIDE_EXCEL_SUM_RANGE: 'outside Excel total range', INTEREST_INVOICE: 'interest invoice',
-  CREDIT_NOTE: 'credit note', TYPED_IN_OUTSTANDING: 'amount typed without a bill', TDS_TYPED_ON_TOTAL_ROW: 'TDS typed on total row',
+  CREDIT_NOTE: 'credit note', TYPED_IN_OUTSTANDING: 'amount typed without a bill', TDS_TYPED_ON_TOTAL_ROW: 'TDS typed on total row', OUTSIDE_EXCEL_TDS_RANGE: 'outside Excel’s TDS total',
   OUTSTANDING_TYPED: 'outstanding typed, not a formula', PAYMENT_NO_DATE: 'paid, no payment date', TEXT_DATE: 'date was text', NO_DUE_DATE: 'no due date',
   UNLABELLED_AMOUNT: 'number in an unlabelled column', REAL_DATE_NOTE: 'note in payment-date cell', CONST_IN_REALISATION: 'typed amount in realisation',
 }
-const interesting = ['MANUAL_ADJ', 'OUTSIDE_EXCEL_SUM_RANGE', 'INTEREST_INVOICE', 'CREDIT_NOTE', 'TYPED_IN_OUTSTANDING', 'TDS_TYPED_ON_TOTAL_ROW', 'OUTSTANDING_TYPED']
+const interesting = ['MANUAL_ADJ', 'OUTSIDE_EXCEL_SUM_RANGE', 'INTEREST_INVOICE', 'CREDIT_NOTE', 'TYPED_IN_OUTSTANDING', 'TDS_TYPED_ON_TOTAL_ROW', 'OUTSTANDING_TYPED', 'OUTSIDE_EXCEL_TDS_RANGE']
 
 function Stat({ label, value, note }) {
   return <div className="kpi small"><span className="kpi-label">{label}</span><span className="kpi-value">{value}</span>{note && <span className="kpi-note">{note}</span>}</div>

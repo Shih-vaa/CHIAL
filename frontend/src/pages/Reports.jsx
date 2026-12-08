@@ -95,14 +95,15 @@ function Ageing() {
   const columns = useMemo(() => [
     accountLink('display_name', 'Party / account'),
     ...['age_not_due', 'age_6m', 'age_6m_1y', 'age_1_2y', 'age_2_3y', 'age_3y'].map((k, i) => money_(k, labels[i])),
+    money_('age_no_due_date', 'No due date'), money_('age_credits', 'Credits & unapplied payments'),
     money_('bills_outstanding', 'Bills outstanding'),
     { accessorKey: 'open_bills', header: 'Open bills', meta: { kind: 'int' } },
   ], [labels.join('|')]) // eslint-disable-line react-hooks/exhaustive-deps
   if (st.error || !st.data) return <Loading state={st} />
-  const keys = ['age_not_due', 'age_6m', 'age_6m_1y', 'age_1_2y', 'age_2_3y', 'age_3y', 'bills_outstanding', 'open_bills']
+  const keys = ['age_not_due', 'age_6m', 'age_6m_1y', 'age_1_2y', 'age_2_3y', 'age_3y', 'age_no_due_date', 'age_credits', 'bills_outstanding', 'open_bills']
   return (
     <>
-      <p className="muted">Unpaid bill amounts by days past the due date as on the chosen date. Excludes TDS and interest. Cut-offs {cutoffs.map((c) => c.toLocaleString('en-IN')).join(' / ')} days{cutoffs.join() === '180,365,730,1095' ? ' (730 and 1,095 to be confirmed)' : ' (set in Settings)'}.</p>
+      <p className="muted">Unpaid bill amounts by days past the due date as on the chosen date. Excludes TDS and interest. “No due date” holds amounts typed without a due date, which cannot be aged; “Credits & unapplied payments” holds credit notes and payments typed without a bill, which are not applied to any bucket. The columns add up to Bills outstanding. Cut-offs {cutoffs.map((c) => c.toLocaleString('en-IN')).join(' / ')} days{cutoffs.join() === '180,365,730,1095' ? ' (730 and 1,095 to be confirmed)' : ' (set in Settings)'}.</p>
       <DataTable columns={columns} data={st.data.rows} totals={sumBy(st.data.rows, keys)} csvName={`ageing_${asOn}`} initialSort={[{ id: 'bills_outstanding', desc: true }]} maxHeight="70vh" />
     </>
   )
@@ -223,6 +224,10 @@ function Recon({ fixedMetric }) {
   const all = useMemo(() => (st.data?.rows || []).filter((r) => r.metric === metric), [st.data, metric])
   const counts = useMemo(() => STATUSES.map((s) => [s, all.filter((r) => r.status === s).length]), [all])
   const data = all.filter((r) => !hide.has(r.status))
+  const causesShown = useMemo(() => {
+    const used = new Set(data.flatMap((r) => (r.reasons || '').split('; ').map((x) => x.split(' (')[0])))
+    return Object.entries(st.data?.causes || {}).filter(([code]) => used.has(code))
+  }, [data, st.data])
   if (st.error || !st.data) return <Loading state={st} />
   const toggle = (s) => setHide((h) => { const n = new Set(h); n.has(s) ? n.delete(s) : n.add(s); return n })
   const moved = batch?.as_on_excel && asOn !== batch.as_on_excel
@@ -247,6 +252,14 @@ function Recon({ fixedMetric }) {
         ))}
       </div>
       <DataTable columns={columns} data={data} csvName={`reconciliation_${metric}`} initialSort={[{ id: 'diff', desc: true }]} maxHeight="64vh" />
+      {causesShown.length > 0 && (
+        <details className="card" open>
+          <summary><b>What the causes mean</b> <span className="muted small">({causesShown.length} used in the rows above)</span></summary>
+          <dl className="causes">
+            {causesShown.map(([code, text]) => <div key={code}><dt>{code}</dt><dd>{text}</dd></div>)}
+          </dl>
+        </details>
+      )}
     </>
   )
 }

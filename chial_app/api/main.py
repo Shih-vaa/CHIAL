@@ -15,6 +15,7 @@ from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 
 from ..importer.loader import ensure_schema, import_dues, import_workbook
+from .causes import CAUSES
 from .settings_admin import ageing_headings, current_assumptions, current_mis_rules, get_values
 
 DSN = os.environ.get("CHIAL_DSN", "host=127.0.0.1 port=5433 dbname=chial user=chial")
@@ -105,10 +106,11 @@ def ageing(batch_id: int, as_on: dt.date | None = None):
     with db() as cur:
         b = _batch(cur, batch_id)
         d = _as_on(b, as_on)
-        cur.execute("""select a.account_id, a.display_name, s.age_not_due, s.age_6m, s.age_6m_1y, s.age_1_2y, s.age_2_3y, s.age_3y, s.open_bills,
-                              s.age_not_due + s.age_6m + s.age_6m_1y + s.age_1_2y + s.age_2_3y + s.age_3y as bills_outstanding
+        # the six buckets + 'no due date' + 'credits' always add up to bills_outstanding (see fn_account_summary)
+        cur.execute("""select a.account_id, a.display_name, s.age_not_due, s.age_6m, s.age_6m_1y, s.age_1_2y, s.age_2_3y, s.age_3y,
+                              s.age_no_due_date, s.age_credits, s.bills_outstanding, s.open_bills
                        from fn_account_summary(%s, %s) s join account a using (account_id)
-                       where s.bills_outstanding <> 0 order by 10 desc""", (batch_id, d))
+                       where s.bills_outstanding <> 0 order by s.bills_outstanding desc""", (batch_id, d))
         return dict(batch_id=batch_id, as_on=d, rows=cur.fetchall())
 
 
@@ -141,7 +143,7 @@ def reconcile(batch_id: int, metric: str | None = None, status: str | None = Non
         for r in rows:
             summary.setdefault(r["metric"], {}).setdefault(r["status"], 0)
             summary[r["metric"]][r["status"]] += 1
-        return dict(batch_id=batch_id, as_on=b["as_on_excel"], summary=summary, rows=rows)
+        return dict(batch_id=batch_id, as_on=b["as_on_excel"], summary=summary, rows=rows, causes=CAUSES)
 
 
 @app.get("/api/batches/{batch_id}/exceptions")
@@ -274,7 +276,7 @@ def build_verification_pack(cur, batch_id: int) -> bytes:
     warns = cur.fetchall()
     cur.execute("""select i.code, a.display_name as account, i.sheet, i.row_no, i.message
                    from import_issue i left join account a using (account_id) where i.batch_id = %s and i.code in
-                   ('MANUAL_ADJUSTMENT','SUPERSEDED_LISTING','UNALLOCATED_PAYMENT','UNCOUNTED_TYPED_AMOUNT','TDS_TYPED_ON_TOTAL_ROW','INTEREST_ADJUSTMENT_ROW')
+                   ('MANUAL_ADJUSTMENT','SUPERSEDED_LISTING','UNALLOCATED_PAYMENT','UNCOUNTED_TYPED_AMOUNT','TDS_TYPED_ON_TOTAL_ROW','INTEREST_ADJUSTMENT_ROW','TDS_TOTAL_RANGE_SHORT','OS_TOTAL_RANGE_SHORT')
                    order by i.code, i.sheet, i.row_no""", (batch_id,))
     items = cur.fetchall()
     assumptions = current_assumptions(cur)
@@ -291,7 +293,7 @@ def build_verification_pack(cur, batch_id: int) -> bytes:
     lines = [("Verification pack", bold), (f"Source file: {b['source_file']}   |   Excel was computed as on {b['as_on_excel']:%d-%b-%Y}   |   batch {batch_id}", None), ("", None),
              ("How to read this workbook", bold),
              ("1. 'Reconciliation' puts the app's figure next to the figure Excel showed, per account and metric. MATCH = within Rs 1. EXPLAINED = the difference is fully accounted for by a listed cause.", wrap),
-             ("2. 'Differences to review' lists every non-matching cell with the cause the app found. NEAR / DIFF rows with no cause are the ones to look at first.", wrap),
+             ("2. 'Differences to review' lists every non-matching cell (interest apart) with the cause the app found; 'What the causes mean' explains each cause. NEAR / DIFF rows with no cause are the ones to look at first.", wrap),
              ("3. 'Hard-coded & manual items' lists every amount typed inside a formula, unallocated payment, superseded listing and similar item the app had to interpret.", wrap),
              ("4. Interest differences are expected: Excel's interest figure is built differently in different ledgers. The app applies ONE rule (below). Please confirm or correct it.", wrap),
              ("", None), ("Rules the app applied (each needs the client's confirmation)", bold)] + [(a, wrap) for a in assumptions] + [
@@ -319,7 +321,7 @@ def build_verification_pack(cur, batch_id: int) -> bytes:
     ws.freeze_panes(1, 2); ws.autofilter(0, 0, len(recon), 8)
 
     ws = wb.add_worksheet("Differences to review")
-    bad = [r for r in recon if r["status"] in ("EXPLAINED", "NEAR", "DIFF") and r["metric"] in ("total_outstanding", "tds_outstanding")]
+    bad = [r for r in recon if r["status"] in ("EXPLAINED", "NEAR", "DIFF") and r["metric"] != "interest_incl_gst"]   # interest waits for the client's rule
     for c, name in enumerate(cols):
         ws.write(0, c, name, h)
     for i, r in enumerate(bad, start=1):
@@ -330,6 +332,19 @@ def build_verification_pack(cur, batch_id: int) -> bytes:
             elif v is not None:
                 ws.write(i, c, v)
     ws.set_column(0, 0, 42); ws.set_column(1, 1, 20); ws.set_column(2, 6, 16); ws.set_column(7, 7, 16); ws.set_column(8, 8, 90)
+
+    ws = wb.add_worksheet("What the causes mean")
+    for c, name in enumerate(["cause", "what it means", "differences it explains"]):
+        ws.write(0, c, name, h)
+    used = {}
+    for r in recon:
+        for part in (r["reasons"] or "").split("; "):
+            code = part.split(" (")[0]
+            if code in CAUSES:
+                used[code] = used.get(code, 0) + 1
+    for i, (code, text) in enumerate(sorted(CAUSES.items(), key=lambda kv: -used.get(kv[0], 0)), start=1):
+        ws.write(i, 0, code); ws.write(i, 1, text, wrap); ws.write_number(i, 2, used.get(code, 0))
+    ws.set_column(0, 0, 44); ws.set_column(1, 1, 130); ws.set_column(2, 2, 22)
 
     ws = wb.add_worksheet("Hard-coded & manual items")
     for c, name in enumerate(["what", "account", "sheet", "row", "detail"]):

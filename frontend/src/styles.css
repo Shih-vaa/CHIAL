@@ -192,3 +192,7 @@ table { border-collapse: collapse; width: 100%; }
 .policy { border-top: 1px solid var(--line); padding: 10px 0; } .policy:first-of-type { border-top: 0; }
 .inline-label { display: inline-flex; flex-direction: row !important; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
 .scroll-box { max-height: 260px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; margin-top: 8px; } .scroll-box.tall { max-height: 460px; }
+
+.causes { margin: 8px 0 0; display: grid; gap: 8px; } .causes dt { font-weight: 600; font-size: 12px; font-family: ui-monospace, Menlo, monospace; }
+.causes dd { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+details.card > summary { cursor: pointer; }
