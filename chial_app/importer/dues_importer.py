@@ -200,6 +200,7 @@ def parse_ledger(sh: SheetData) -> Ledger:
                 break  # roll-forward / contract-facts block: nothing below it is a bill line (e.g. SD receipt tables)
             if _is_total_row(sh, r, by_name):
                 blk["total_row"] = r
+                blk.setdefault("total_rows", []).append(r)
                 blk["xl_totals"] = {k: to_num(sh.val(r, by_name[k])) for k in
                                     ("bill_amt", "realisation", "outstanding", "net_payment", "tds_booked", "tds_26as", "tds_not_rcvd", "interest")
                                     if k in by_name}
@@ -239,9 +240,38 @@ def parse_ledger(sh: SheetData) -> Ledger:
             continue
         kept.append(ln)
     led.lines = kept
+    _flag_range(sh, led, "tds_outstanding", "OUTSIDE_EXCEL_TDS_RANGE", ("BILL", "TDS_ADJ", "PAYMENT_ADJ"), "TDS_TOTAL_RANGE_SHORT", "TDS-not-received")
+    _flag_range(sh, led, "os_prior", "OUTSIDE_EXCEL_SUM_RANGE", ("BILL", "PAYMENT_ADJ"), "OS_TOTAL_RANGE_SHORT", "prior-years outstanding")
     if not led.lines:
         _issue(led, "NO_LINES", msg="no bill lines found")
     return led
+
+
+def _flag_range(sh, led: Ledger, key: str, flag: str, kinds: tuple, issue_code: str, what: str):
+    """A ledger's roll-forward reads total cells such as =G212 (outstanding of the prior years) or =L361 (TDS not received), each a
+    =SUM(...) or =SUBTOTAL(9,...) over a fixed row range. Where that range stops short of the lines of its block (HPCL: SUM(L352:L354) over
+    rows 352-360; IB: SUBTOTAL(9,G164:G211) over a block that starts at row 10), the lines left out are flagged so the reconciliation can say so."""
+    from .xlsheet import col_idx
+    for ent in led.summary_all.get(key, []):
+        m = re.match(r"=\s*\+?\$?([A-Z]+)\$?(\d+)\s*$", ent.get("formula") or "")
+        if not m:
+            continue
+        trow = int(m.group(2))
+        mm = re.search(r"(?:SUM|SUBTOTAL)\(\s*(?:9\s*,\s*)?\$?[A-Z]+\$?(\d+)\s*:\s*\$?[A-Z]+\$?(\d+)\s*\)", str(sh.raw(trow, col_idx(m.group(1)))))
+        blk = next((b for b in led.blocks if trow in b.get("total_rows", [])), None)
+        if not mm or not blk:
+            continue
+        lo, hi = int(mm.group(1)), int(mm.group(2))
+        after = max([t for t in blk["total_rows"] if t < trow], default=blk["header_row"])   # the lines this total is meant to cover
+        left_out = [ln for ln in led.lines if ln.get("header_row") == blk["header_row"] and after < ln["row"] < trow and ln["kind"] in kinds
+                    and not (lo <= ln["row"] <= hi) and flag not in ln["flags"]]
+        for ln in left_out:
+            ln["flags"].append(flag)
+        if left_out:
+            _issue(led, issue_code, row=trow, severity="warn",
+                   msg=f"Excel's {what} total at row {trow} sums rows {lo}-{hi}, but the block's lines run from row {after + 1} to {trow - 1}; "
+                       f"{len(left_out)} lines (rows {left_out[0]['row']}-{left_out[-1]['row']}) are left out of Excel's figure",
+                   first_row=lo, last_row=hi)
 
 
 def _counted_ranges(sh, led: Ledger) -> list[tuple[int, int]]:

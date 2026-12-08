@@ -407,7 +407,12 @@ $$;
 --   Total outstanding = bill outstanding (all years) + prior-year TDS not in 26AS - advance
 --   TDS outstanding   = current-year TDS not in 26AS
 -- p_prior_tds_in_os switches the first rule off. CONFIRM with the client.
-create or replace function fn_account_summary(p_batch int, p_as_on date, p_prior_tds_in_os boolean default null)
+-- The six age buckets hold open bills that have a due date. Two more columns hold the rest of bills_outstanding so that
+--   age_not_due + age_6m + age_6m_1y + age_1_2y + age_2_3y + age_3y + age_no_due_date + age_credits = bills_outstanding:
+--   age_no_due_date = open amounts typed with no due date (they cannot be aged); age_credits = credit notes and payments typed
+--   without a bill (negative lines; not applied to any particular bill, so no assumption is made about which bucket they reduce).
+drop function if exists fn_account_summary(int, date, boolean);
+create function fn_account_summary(p_batch int, p_as_on date, p_prior_tds_in_os boolean default null)
 returns table (
     account_id int,
     bills_outstanding numeric, prior_tds_due numeric, advance numeric, total_outstanding numeric,
@@ -415,7 +420,8 @@ returns table (
     interest numeric, interest_gst numeric, interest_incl_gst numeric,
     os_plus_interest numeric,
     age_not_due numeric, age_6m numeric, age_6m_1y numeric, age_1_2y numeric, age_2_3y numeric, age_3y numeric,
-    open_bills int
+    open_bills int,
+    age_no_due_date numeric, age_credits numeric
 )
 language sql stable as $$
 with cfg as (select coalesce(p_prior_tds_in_os, fn_setting_bool('tds.prior_in_outstanding', true)) as prior_tds),
@@ -432,7 +438,9 @@ agg as (
            sum(outstanding) filter (where ageing = '1 - 2 Years')       as a3,
            sum(outstanding) filter (where ageing = '2 - 3 Years')       as a4,
            sum(outstanding) filter (where ageing = '3 Years')           as a5,
-           count(*) filter (where outstanding > 0.5)::int as nb
+           count(*) filter (where outstanding > 0.5)::int as nb,
+           sum(outstanding) filter (where ageing is null and outstanding > 0) as no_due,
+           sum(outstanding) filter (where ageing is null and outstanding < 0) as credits
     from c group by account_id
 )
 select a.account_id,
@@ -445,7 +453,7 @@ select a.account_id,
        coalesce(g.bills_os, 0) + case when (select prior_tds from cfg) then coalesce(g.tds_prior, 0) else 0 end - coalesce(i.advance, 0)
            + coalesce(g.int_ex, 0) + coalesce(g.int_gst, 0),
        coalesce(g.a0, 0), coalesce(g.a1, 0), coalesce(g.a2, 0), coalesce(g.a3, 0), coalesce(g.a4, 0), coalesce(g.a5, 0),
-       coalesce(g.nb, 0)
+       coalesce(g.nb, 0), coalesce(g.no_due, 0), coalesce(g.credits, 0)
 from account a
 join (select account_id from bill_line where batch_id = p_batch
       union select account_id from account_input where batch_id = p_batch) b on b.account_id = a.account_id
@@ -532,6 +540,82 @@ $$;
 -- App vs Excel at the date Excel was computed for, per account and metric.
 -- Excel numbers come from xl_figure; they are never copied into the app's numbers.
 -- Status: MATCH (within 1 rupee), EXPLAINED (the rest is accounted for in recon_explanation), NEAR (unexplained < 1000), DIFF.
+-- Why Excel's ageing columns differ from the app's. Excel's report ageing cells are SUMIF(ledger!N:N, bucket label, ledger!G:G) over a fixed
+-- row range of one ledger sheet. This replays that formula from the per-line values stored at import (bill_line.ageing_xl / outstanding_xl)
+-- and sets it against the app's own lines, so every difference is traced to a cause:
+--   AGEING_OUTSIDE_EXCEL_RANGE   the formula's rows stop before bills the ledger has (the range was never extended)
+--   AGEING_READS_OTHER_LEDGER    the formula reads a different ledger sheet from the account's own
+--   AGEING_LEDGER_NOT_IMPORTED   the formula reads a sheet that was not imported (hidden)
+--   HARD_CODED_AMOUNT_IN_AGEING_FORMULA   a typed amount is added inside the formula
+--   AGEING_BUCKET_DIFFERS        same bill, Excel's label puts it in another bucket (Excel ages by its Days column, 0 when no payment date)
+--   AGEING_CREDIT_IN_EXCEL_BUCKET   Excel nets a credit / unapplied payment row inside a bucket; the app shows credits in their own column
+--   AGEING_AMOUNT_DIFFERS        same bill and bucket, different amount
+--   SUPERSEDED_LISTING           a listing the app excluded as superseded
+-- effect = (app - Excel) accounted for by the cause, so effects add up to the reconciliation difference.
+create or replace function fn_ageing_explain(p_batch int)
+returns table (account_id int, metric text, code text, effect numeric)
+language sql stable as $$
+with lab(metric, label) as (values ('age_not_due', 'NOT DUE'), ('age_6m', '6 Months'), ('age_6m_1y', '6 Months - 1 Year'),
+                                   ('age_1_2y', '1 - 2 Years'), ('age_2_3y', '2 - 3 Years'), ('age_3y', '3 Years')),
+fx as (
+    select x.account_id, l.metric, l.label, coalesce(x.value, 0) as xl, (z.m)[1] as sh, (z.m)[2]::int as r0, (z.m)[3]::int as r1,
+           coalesce((z.ad)[1]::numeric, 0) as addend
+    from xl_figure x
+    join lab l on 'report.' || l.metric = x.metric
+    cross join lateral (select regexp_match(x.formula, $re$SUMIF\(\s*'?([^'!]+)'?!\$[A-Z]+\$(\d+):\$[A-Z]+\$(\d+)$re$) as m,
+                               regexp_match(x.formula, $re$\)\s*([+-]\s*\d+(?:\.\d+)?)\s*\Z$re$) as ad) z
+    where x.batch_id = p_batch and x.formula is not null and z.m is not null
+),
+app as (
+    select c.line_id, c.account_id, c.sheet, c.row_no, c.outstanding, c.ageing, bl.superseded_by_row
+    from fn_line_calc(p_batch, (select as_on_excel from import_batch where batch_id = p_batch)) c
+    join bill_line bl on bl.line_id = c.line_id
+),
+appside as (
+    select a.account_id, l.metric, a.line_id, a.sheet, a.row_no, a.outstanding as amt
+    from app a join lab l on l.label = a.ageing
+    where coalesce(a.outstanding, 0) <> 0 and exists (select 1 from fx f where f.account_id = a.account_id)
+),
+xlside as (
+    select f.account_id, f.metric, bl.line_id, bl.sheet, bl.row_no, bl.outstanding_xl as amt, bl.superseded_by_row
+    from fx f join bill_line bl on bl.batch_id = p_batch and bl.sheet = f.sh and bl.row_no between f.r0 and f.r1 and bl.ageing_xl = f.label
+    where coalesce(bl.outstanding_xl, 0) <> 0
+),
+j as (
+    select coalesce(s.account_id, x.account_id) as account_id, coalesce(s.metric, x.metric) as metric, coalesce(s.line_id, x.line_id) as line_id,
+           s.amt as app_amt, x.amt as xl_amt, s.sheet as a_sheet, s.row_no as a_row, x.superseded_by_row as x_sup
+    from appside s full join xlside x on x.account_id = s.account_id and x.metric = s.metric and x.line_id = s.line_id
+),
+classified as (
+    select j.account_id, j.metric,
+           case
+             when j.app_amt is not null and j.xl_amt is not null then
+                  case when abs(j.app_amt - j.xl_amt) > 0.005 then 'AGEING_AMOUNT_DIFFERS' end
+             when j.app_amt is not null then      -- the app has it in this bucket, Excel does not
+                  case when not (j.a_sheet = f.sh and j.a_row between f.r0 and f.r1) then
+                            case when j.a_sheet = f.sh then 'AGEING_OUTSIDE_EXCEL_RANGE' else 'AGEING_READS_OTHER_LEDGER' end
+                       when exists (select 1 from xlside o where o.account_id = j.account_id and o.line_id = j.line_id and o.metric <> j.metric) then 'AGEING_BUCKET_DIFFERS'
+                       else 'AGEING_AMOUNT_DIFFERS' end
+             else                                 -- Excel has it in this bucket, the app does not
+                  case when not exists (select 1 from app a where a.account_id = j.account_id and a.line_id = j.line_id) then 'AGEING_READS_OTHER_LEDGER'
+                       when j.x_sup is not null then 'SUPERSEDED_LISTING'
+                       when exists (select 1 from appside o where o.account_id = j.account_id and o.line_id = j.line_id and o.metric <> j.metric) then 'AGEING_BUCKET_DIFFERS'
+                       when j.xl_amt < 0 then 'AGEING_CREDIT_IN_EXCEL_BUCKET'
+                       else 'AGEING_AMOUNT_DIFFERS' end
+           end as code,
+           coalesce(j.app_amt, 0) - coalesce(j.xl_amt, 0) as effect
+    from j join fx f on f.account_id = j.account_id and f.metric = j.metric
+),
+rest as (
+    select f.account_id, f.metric, 'HARD_CODED_AMOUNT_IN_AGEING_FORMULA' as code, -f.addend as effect from fx f where f.addend <> 0
+    union all
+    select f.account_id, f.metric, 'AGEING_LEDGER_NOT_IMPORTED', -(f.xl - f.addend) from fx f
+    where abs(f.xl - f.addend) > 0.005 and not exists (select 1 from bill_line b where b.batch_id = p_batch and b.sheet = f.sh)
+)
+select account_id, metric, code, sum(effect) from (select * from classified where code is not null union all select * from rest) u
+group by account_id, metric, code having abs(sum(effect)) > 0.005
+$$;
+
 create or replace function fn_reconcile(p_batch int, p_prior_tds_in_os boolean default null)
 returns table (
     account_id int, account text, metric text, app_value numeric, excel_value numeric, diff numeric,
@@ -539,6 +623,32 @@ returns table (
 )
 language sql stable as $$
 with b as (select as_on_excel as d from import_batch where batch_id = p_batch),
+-- causes of a TDS-outstanding difference that sit in Excel, found live from what the import stored:
+--   the report's TDS cell is the same cell as its total-outstanding cell (Air Charter: both read B93);
+--   the ledger cell it reads is blank (Civil Aviation Haryana: B161 never filled);
+--   the ledger's TDS-not-received SUM stops short of the block's last lines (HPCL: SUM(L352:L354) over rows 352-360).
+tds_same_cell as (
+    select t.account_id from xl_figure t
+    join xl_figure o on o.batch_id = t.batch_id and o.account_id = t.account_id and o.metric = 'report.total_outstanding' and o.formula = t.formula
+    where t.batch_id = p_batch and t.metric = 'report.tds_outstanding' and t.formula is not null
+),
+tds_blank as (
+    select account_id from xl_figure where batch_id = p_batch and metric = 'ledger.tds_outstanding' and value is null
+),
+-- Indus Tower types a few paise into each line's Realisation formula (=I+J+0.31). The line shows it, but Excel's roll-forward uses the
+-- column totals of Net Payment and TDS, which leave it out, so the two totals differ by the sum of those typed amounts.
+const_real as (
+    select c.account_id, -sum(c.realised - (coalesce(bl.net_payment, 0) + coalesce(bl.tds_booked, 0))) as eff
+    from fn_line_calc(p_batch, (select d from b)) c join bill_line bl on bl.line_id = c.line_id
+    where c.fy_kind = 'CURRENT' and c.kind = 'BILL' and 'CONST_IN_REALISATION' = any(bl.flags)
+      and not exists (select 1 from recon_explanation e where e.batch_id = p_batch and e.account_id = c.account_id and e.code = 'ROLLFORWARD_CELLS_EMPTY')
+    group by 1
+),
+tds_short as (
+    select c.account_id, sum(c.tds_due) filter (where c.fy_kind = 'CURRENT' or not coalesce(p_prior_tds_in_os, fn_setting_bool('tds.prior_in_outstanding', true))) as v
+    from fn_line_calc(p_batch, (select d from b)) c join bill_line bl on bl.line_id = c.line_id
+    where 'OUTSIDE_EXCEL_TDS_RANGE' = any(bl.flags) group by 1
+),
 s as (select * from fn_account_summary(p_batch, (select d from b), p_prior_tds_in_os)),
 pairs as (
     select account_id, 'total_outstanding' as metric, total_outstanding as app from s
@@ -553,15 +663,31 @@ pairs as (
 ),
 ex as (
     select account_id, metric, sum(effect) eff, string_agg(code || ' (' || round(effect)::text || ')', '; ' order by code) why
-    from recon_explanation where batch_id = p_batch group by 1, 2
+    from (select e.account_id, e.metric, e.code, e.effect from recon_explanation e where e.batch_id = p_batch
+          union all select a.account_id, a.metric, a.code, a.effect from fn_ageing_explain(p_batch) a) u
+    group by 1, 2
 ),
 calc as (
     select p.account_id, p.metric, p.app, x.value as xl, p.app - x.value as diff,
            coalesce(e.eff, 0)
              + case when p.metric = 'total_outstanding' and t.value is not null
-                    then -(t.value - s.prior_tds_due) else 0 end as eff,
+                    then -(t.value - s.prior_tds_due) else 0 end
+             + case when p.metric = 'total_outstanding' then coalesce((select cr.eff from const_real cr where cr.account_id = p.account_id), 0) else 0 end
+             + case when p.metric = 'tds_outstanding' then
+                         coalesce((select v from tds_short ts where ts.account_id = p.account_id), 0)
+                         + case when p.account_id in (select account_id from tds_same_cell) or p.account_id in (select account_id from tds_blank)
+                                then p.app - coalesce(x.value, 0) else 0 end
+                    else 0 end as eff,
            concat_ws('; ', e.why, case when p.metric = 'total_outstanding' and t.value is not null and abs(t.value - s.prior_tds_due) > 1
-                                       then 'TDS_DUE_CELL_DIFFERS (' || round(-(t.value - s.prior_tds_due))::text || ')' end) as why
+                                       then 'TDS_DUE_CELL_DIFFERS (' || round(-(t.value - s.prior_tds_due))::text || ')' end,
+                     case when p.metric = 'total_outstanding' and coalesce((select cr.eff from const_real cr where cr.account_id = p.account_id), 0) <> 0
+                          then 'CONST_IN_REALISATION (' || round((select cr.eff from const_real cr where cr.account_id = p.account_id))::text || ')' end,
+                     case when p.metric = 'tds_outstanding' and p.account_id in (select account_id from tds_same_cell) and abs(p.app - coalesce(x.value, 0)) > 1
+                          then 'EXCEL_TDS_CELL_IS_THE_TOTAL_OUTSTANDING_CELL (' || round(p.app - coalesce(x.value, 0))::text || ')' end,
+                     case when p.metric = 'tds_outstanding' and p.account_id in (select account_id from tds_blank) and abs(p.app - coalesce(x.value, 0)) > 1
+                          then 'TDS_CELL_EMPTY_IN_LEDGER (' || round(p.app - coalesce(x.value, 0))::text || ')' end,
+                     case when p.metric = 'tds_outstanding' and coalesce((select v from tds_short ts where ts.account_id = p.account_id), 0) <> 0
+                          then 'OUTSIDE_EXCEL_TDS_RANGE (' || round((select v from tds_short ts where ts.account_id = p.account_id))::text || ')' end) as why
     from pairs p
     join s on s.account_id = p.account_id
     left join xl_figure x on x.batch_id = p_batch and x.account_id = p.account_id and x.metric = 'report.' || p.metric
